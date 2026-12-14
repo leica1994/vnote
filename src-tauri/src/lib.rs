@@ -19,7 +19,6 @@ mod snowflake;
 mod subtitle;
 mod subtitle_optimizer;
 pub mod validation;
-mod keyring_manager;
 mod video_server;
 pub mod storage_paths;
 

@@ -10,9 +10,6 @@ use crate::snowflake;
 
 const INIT_SQL: &str = include_str!("sql/init.sql");
 
-/// API 密钥已迁移到系统密钥环的占位符
-pub const API_KEY_MIGRATED_PLACEHOLDER: &str = "***MIGRATED***";
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AiConfig {
     pub id: String,
@@ -496,31 +493,11 @@ impl Database {
         )?;
 
         let configs = stmt.query_map([], |row| {
-            let config_id: String = row.get(0)?;
-            let db_api_key: String = row.get(3)?;
-
-            // Try to get API key from keyring first
-            let api_key = crate::keyring_manager::get_api_key(
-                crate::keyring_manager::KeyType::AiConfig,
-                &config_id,
-            ).unwrap_or_else(|_| {
-                // If keyring fails, check if we need to migrate from database
-                if !db_api_key.is_empty() && db_api_key != API_KEY_MIGRATED_PLACEHOLDER {
-                    // Try to migrate to keyring
-                    let _ = crate::keyring_manager::store_api_key(
-                        crate::keyring_manager::KeyType::AiConfig,
-                        &config_id,
-                        &db_api_key,
-                    );
-                }
-                db_api_key
-            });
-
             Ok(AiConfig {
-                id: config_id,
+                id: row.get(0)?,
                 title: row.get(1)?,
                 base_url: row.get(2)?,
-                api_key,
+                api_key: row.get(3)?,
                 model: row.get(4)?,
                 reasoning_effort: row.get(5)?,
                 sort_order: row.get(6)?,
@@ -546,26 +523,10 @@ impl Database {
         )?;
         let is_default = if count == 0 { 1 } else { config.is_default as i32 };
 
-        // Store API key to keyring, use placeholder in database
-        let db_api_key = if crate::keyring_manager::is_keyring_available() {
-            API_KEY_MIGRATED_PLACEHOLDER
-        } else {
-            &config.api_key
-        };
-
         conn.execute(
             "INSERT INTO ai_configs (id, title, base_url, api_key, model, reasoning_effort, sort_order, is_default, concurrent_limit, request_timeout, rate_limit) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            (&new_id, &config.title, &config.base_url, db_api_key, &config.model, &config.reasoning_effort, config.sort_order, is_default, config.concurrent_limit, config.request_timeout, config.rate_limit),
+            (&new_id, &config.title, &config.base_url, &config.api_key, &config.model, &config.reasoning_effort, config.sort_order, is_default, config.concurrent_limit, config.request_timeout, config.rate_limit),
         )?;
-
-        // Store API key to keyring
-        if crate::keyring_manager::is_keyring_available() {
-            let _ = crate::keyring_manager::store_api_key(
-                crate::keyring_manager::KeyType::AiConfig,
-                &new_id,
-                &config.api_key,
-            );
-        }
 
         Ok(new_id)
     }
@@ -573,26 +534,10 @@ impl Database {
     pub fn update_ai_config(&self, config: &AiConfig) -> SqliteResult<()> {
         let conn = self.connection();
 
-        // Store API key to keyring, use placeholder in database
-        let db_api_key = if crate::keyring_manager::is_keyring_available() {
-            API_KEY_MIGRATED_PLACEHOLDER
-        } else {
-            &config.api_key
-        };
-
         conn.execute(
             "UPDATE ai_configs SET title = ?1, base_url = ?2, api_key = ?3, model = ?4, reasoning_effort = ?5, sort_order = ?6, is_default = ?7, concurrent_limit = ?8, request_timeout = ?9, rate_limit = ?10 WHERE id = ?11",
-            (&config.title, &config.base_url, db_api_key, &config.model, &config.reasoning_effort, config.sort_order, config.is_default as i32, config.concurrent_limit, config.request_timeout, config.rate_limit, &config.id),
+            (&config.title, &config.base_url, &config.api_key, &config.model, &config.reasoning_effort, config.sort_order, config.is_default as i32, config.concurrent_limit, config.request_timeout, config.rate_limit, &config.id),
         )?;
-
-        // Update API key in keyring
-        if crate::keyring_manager::is_keyring_available() {
-            let _ = crate::keyring_manager::store_api_key(
-                crate::keyring_manager::KeyType::AiConfig,
-                &config.id,
-                &config.api_key,
-            );
-        }
 
         Ok(())
     }
@@ -619,17 +564,11 @@ impl Database {
              FROM ai_configs WHERE is_default = 1 LIMIT 1"
         )?;
         let result = stmt.query_row([], |row| {
-            let config_id: String = row.get(0)?;
-            let db_api_key: String = row.get(3)?;
-            let api_key = crate::keyring_manager::get_api_key(
-                crate::keyring_manager::KeyType::AiConfig,
-                &config_id,
-            ).unwrap_or(db_api_key);
             Ok(AiConfig {
-                id: config_id,
+                id: row.get(0)?,
                 title: row.get(1)?,
                 base_url: row.get(2)?,
-                api_key,
+                api_key: row.get(3)?,
                 model: row.get(4)?,
                 reasoning_effort: row.get(5)?,
                 sort_order: row.get(6)?,
@@ -645,13 +584,6 @@ impl Database {
     pub fn delete_ai_config(&self, id: &str) -> SqliteResult<()> {
         let conn = self.connection();
         conn.execute("DELETE FROM ai_configs WHERE id = ?1", [id])?;
-
-        // Delete API key from keyring
-        let _ = crate::keyring_manager::delete_api_key(
-            crate::keyring_manager::KeyType::AiConfig,
-            id,
-        );
-
         Ok(())
     }
 
@@ -1132,31 +1064,11 @@ impl Database {
         )?;
 
         let result = stmt.query_row([id], |row| {
-            let config_id: String = row.get(0)?;
-            let db_api_key: String = row.get(3)?;
-
-            // Try to get API key from keyring first
-            let api_key = crate::keyring_manager::get_api_key(
-                crate::keyring_manager::KeyType::AiConfig,
-                &config_id,
-            ).unwrap_or_else(|_| {
-                // If keyring fails, check if we need to migrate from database
-                if !db_api_key.is_empty() && db_api_key != API_KEY_MIGRATED_PLACEHOLDER {
-                    // Try to migrate to keyring
-                    let _ = crate::keyring_manager::store_api_key(
-                        crate::keyring_manager::KeyType::AiConfig,
-                        &config_id,
-                        &db_api_key,
-                    );
-                }
-                db_api_key
-            });
-
             Ok(AiConfig {
-                id: config_id,
+                id: row.get(0)?,
                 title: row.get(1)?,
                 base_url: row.get(2)?,
-                api_key,
+                api_key: row.get(3)?,
                 model: row.get(4)?,
                 reasoning_effort: row.get(5)?,
                 sort_order: row.get(6)?,
@@ -1281,28 +1193,11 @@ impl Database {
         )?;
 
         let configs = stmt.query_map([], |row| {
-            let config_id: String = row.get(0)?;
-            let db_api_key: String = row.get(3)?;
-
-            let api_key = crate::keyring_manager::get_api_key(
-                crate::keyring_manager::KeyType::EmbeddingConfig,
-                &config_id,
-            ).unwrap_or_else(|_| {
-                if !db_api_key.is_empty() && db_api_key != API_KEY_MIGRATED_PLACEHOLDER {
-                    let _ = crate::keyring_manager::store_api_key(
-                        crate::keyring_manager::KeyType::EmbeddingConfig,
-                        &config_id,
-                        &db_api_key,
-                    );
-                }
-                db_api_key
-            });
-
             Ok(EmbeddingConfig {
-                id: config_id,
+                id: row.get(0)?,
                 title: row.get(1)?,
                 base_url: row.get(2)?,
-                api_key,
+                api_key: row.get(3)?,
                 model: row.get(4)?,
                 sort_order: row.get(5)?,
                 is_default: row.get::<_, i64>(6)? != 0,
@@ -1321,29 +1216,11 @@ impl Database {
         )?;
 
         let result = stmt.query_row([], |row| {
-            let config_id: String = row.get(0)?;
-            let db_api_key: String = row.get(3)?;
-
-            // Try to get API key from keyring first
-            let api_key = crate::keyring_manager::get_api_key(
-                crate::keyring_manager::KeyType::EmbeddingConfig,
-                &config_id,
-            ).unwrap_or_else(|_| {
-                if !db_api_key.is_empty() && db_api_key != API_KEY_MIGRATED_PLACEHOLDER {
-                    let _ = crate::keyring_manager::store_api_key(
-                        crate::keyring_manager::KeyType::EmbeddingConfig,
-                        &config_id,
-                        &db_api_key,
-                    );
-                }
-                db_api_key
-            });
-
             Ok(EmbeddingConfig {
-                id: config_id,
+                id: row.get(0)?,
                 title: row.get(1)?,
                 base_url: row.get(2)?,
-                api_key,
+                api_key: row.get(3)?,
                 model: row.get(4)?,
                 sort_order: row.get(5)?,
                 is_default: row.get::<_, i64>(6)? != 0,
@@ -1358,31 +1235,11 @@ impl Database {
                     "SELECT id, title, base_url, api_key, model, sort_order, is_default FROM embedding_configs ORDER BY sort_order LIMIT 1"
                 )?;
                 let fallback = stmt.query_row([], |row| {
-                    let config_id: String = row.get(0)?;
-                    let db_api_key: String = row.get(3)?;
-
-                    // Try to get API key from keyring first
-                    let api_key = crate::keyring_manager::get_api_key(
-                        crate::keyring_manager::KeyType::EmbeddingConfig,
-                        &config_id,
-                    ).unwrap_or_else(|_| {
-                        // If keyring fails, check if we need to migrate from database
-                        if !db_api_key.is_empty() && db_api_key != API_KEY_MIGRATED_PLACEHOLDER {
-                            // Try to migrate to keyring
-                            let _ = crate::keyring_manager::store_api_key(
-                                crate::keyring_manager::KeyType::EmbeddingConfig,
-                                &config_id,
-                                &db_api_key,
-                            );
-                        }
-                        db_api_key
-                    });
-
                     Ok(EmbeddingConfig {
-                        id: config_id,
+                        id: row.get(0)?,
                         title: row.get(1)?,
                         base_url: row.get(2)?,
-                        api_key,
+                        api_key: row.get(3)?,
                         model: row.get(4)?,
                         sort_order: row.get(5)?,
                         is_default: row.get::<_, i64>(6)? != 0,
@@ -1410,26 +1267,10 @@ impl Database {
         )?;
         let is_default = if count == 0 { 1 } else { config.is_default as i32 };
 
-        // Store API key to keyring, use placeholder in database
-        let db_api_key = if crate::keyring_manager::is_keyring_available() {
-            API_KEY_MIGRATED_PLACEHOLDER
-        } else {
-            &config.api_key
-        };
-
         conn.execute(
             "INSERT INTO embedding_configs (id, title, base_url, api_key, model, sort_order, is_default) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            (&new_id, &config.title, &config.base_url, db_api_key, &config.model, config.sort_order, is_default),
+            (&new_id, &config.title, &config.base_url, &config.api_key, &config.model, config.sort_order, is_default),
         )?;
-
-        // Store API key to keyring
-        if crate::keyring_manager::is_keyring_available() {
-            let _ = crate::keyring_manager::store_api_key(
-                crate::keyring_manager::KeyType::EmbeddingConfig,
-                &new_id,
-                &config.api_key,
-            );
-        }
 
         Ok(new_id)
     }
@@ -1437,26 +1278,10 @@ impl Database {
     pub fn update_embedding_config(&self, config: &EmbeddingConfig) -> SqliteResult<()> {
         let conn = self.connection();
 
-        // Store API key to keyring, use placeholder in database
-        let db_api_key = if crate::keyring_manager::is_keyring_available() {
-            API_KEY_MIGRATED_PLACEHOLDER
-        } else {
-            &config.api_key
-        };
-
         conn.execute(
             "UPDATE embedding_configs SET title = ?1, base_url = ?2, api_key = ?3, model = ?4, sort_order = ?5, is_default = ?6 WHERE id = ?7",
-            (&config.title, &config.base_url, db_api_key, &config.model, config.sort_order, config.is_default as i32, &config.id),
+            (&config.title, &config.base_url, &config.api_key, &config.model, config.sort_order, config.is_default as i32, &config.id),
         )?;
-
-        // Update API key in keyring
-        if crate::keyring_manager::is_keyring_available() {
-            let _ = crate::keyring_manager::store_api_key(
-                crate::keyring_manager::KeyType::EmbeddingConfig,
-                &config.id,
-                &config.api_key,
-            );
-        }
 
         Ok(())
     }
@@ -1485,11 +1310,6 @@ impl Database {
 
         conn.execute("DELETE FROM embedding_configs WHERE id = ?1", [id])?;
 
-        let _ = crate::keyring_manager::delete_api_key(
-            crate::keyring_manager::KeyType::EmbeddingConfig,
-            id,
-        );
-
         if is_default != 0 {
             conn.execute(
                 "UPDATE embedding_configs SET is_default = 1 WHERE id = (SELECT id FROM embedding_configs ORDER BY sort_order LIMIT 1)",
@@ -1507,29 +1327,11 @@ impl Database {
         )?;
 
         let configs = stmt.query_map([], |row| {
-            let config_id: String = row.get(0)?;
-            let db_api_key: String = row.get(3)?;
-
-            // Try to get API key from keyring first
-            let api_key = crate::keyring_manager::get_api_key(
-                crate::keyring_manager::KeyType::RerankerConfig,
-                &config_id,
-            ).unwrap_or_else(|_| {
-                if !db_api_key.is_empty() && db_api_key != API_KEY_MIGRATED_PLACEHOLDER {
-                    let _ = crate::keyring_manager::store_api_key(
-                        crate::keyring_manager::KeyType::RerankerConfig,
-                        &config_id,
-                        &db_api_key,
-                    );
-                }
-                db_api_key
-            });
-
             Ok(RerankerConfig {
-                id: config_id,
+                id: row.get(0)?,
                 title: row.get(1)?,
                 base_url: row.get(2)?,
-                api_key,
+                api_key: row.get(3)?,
                 model: row.get(4)?,
                 sort_order: row.get(5)?,
                 is_default: row.get::<_, i64>(6)? != 0,
@@ -1548,29 +1350,11 @@ impl Database {
         )?;
 
         let result = stmt.query_row([], |row| {
-            let config_id: String = row.get(0)?;
-            let db_api_key: String = row.get(3)?;
-
-            // Try to get API key from keyring first
-            let api_key = crate::keyring_manager::get_api_key(
-                crate::keyring_manager::KeyType::RerankerConfig,
-                &config_id,
-            ).unwrap_or_else(|_| {
-                if !db_api_key.is_empty() && db_api_key != API_KEY_MIGRATED_PLACEHOLDER {
-                    let _ = crate::keyring_manager::store_api_key(
-                        crate::keyring_manager::KeyType::RerankerConfig,
-                        &config_id,
-                        &db_api_key,
-                    );
-                }
-                db_api_key
-            });
-
             Ok(RerankerConfig {
-                id: config_id,
+                id: row.get(0)?,
                 title: row.get(1)?,
                 base_url: row.get(2)?,
-                api_key,
+                api_key: row.get(3)?,
                 model: row.get(4)?,
                 sort_order: row.get(5)?,
                 is_default: row.get::<_, i64>(6)? != 0,
@@ -1585,31 +1369,11 @@ impl Database {
                     "SELECT id, title, base_url, api_key, model, sort_order, is_default FROM reranker_configs ORDER BY sort_order LIMIT 1"
                 )?;
                 let fallback = stmt.query_row([], |row| {
-                    let config_id: String = row.get(0)?;
-                    let db_api_key: String = row.get(3)?;
-
-                    // Try to get API key from keyring first
-                    let api_key = crate::keyring_manager::get_api_key(
-                        crate::keyring_manager::KeyType::RerankerConfig,
-                        &config_id,
-                    ).unwrap_or_else(|_| {
-                        // If keyring fails, check if we need to migrate from database
-                        if !db_api_key.is_empty() && db_api_key != API_KEY_MIGRATED_PLACEHOLDER {
-                            // Try to migrate to keyring
-                            let _ = crate::keyring_manager::store_api_key(
-                                crate::keyring_manager::KeyType::RerankerConfig,
-                                &config_id,
-                                &db_api_key,
-                            );
-                        }
-                        db_api_key
-                    });
-
                     Ok(RerankerConfig {
-                        id: config_id,
+                        id: row.get(0)?,
                         title: row.get(1)?,
                         base_url: row.get(2)?,
-                        api_key,
+                        api_key: row.get(3)?,
                         model: row.get(4)?,
                         sort_order: row.get(5)?,
                         is_default: row.get::<_, i64>(6)? != 0,
@@ -1637,26 +1401,10 @@ impl Database {
         )?;
         let is_default = if count == 0 { 1 } else { config.is_default as i32 };
 
-        // Store API key to keyring, use placeholder in database
-        let db_api_key = if crate::keyring_manager::is_keyring_available() {
-            API_KEY_MIGRATED_PLACEHOLDER
-        } else {
-            &config.api_key
-        };
-
         conn.execute(
             "INSERT INTO reranker_configs (id, title, base_url, api_key, model, sort_order, is_default) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            (&new_id, &config.title, &config.base_url, db_api_key, &config.model, config.sort_order, is_default),
+            (&new_id, &config.title, &config.base_url, &config.api_key, &config.model, config.sort_order, is_default),
         )?;
-
-        // Store API key to keyring
-        if crate::keyring_manager::is_keyring_available() {
-            let _ = crate::keyring_manager::store_api_key(
-                crate::keyring_manager::KeyType::RerankerConfig,
-                &new_id,
-                &config.api_key,
-            );
-        }
 
         Ok(new_id)
     }
@@ -1664,26 +1412,10 @@ impl Database {
     pub fn update_reranker_config(&self, config: &RerankerConfig) -> SqliteResult<()> {
         let conn = self.connection();
 
-        // Store API key to keyring, use placeholder in database
-        let db_api_key = if crate::keyring_manager::is_keyring_available() {
-            API_KEY_MIGRATED_PLACEHOLDER
-        } else {
-            &config.api_key
-        };
-
         conn.execute(
             "UPDATE reranker_configs SET title = ?1, base_url = ?2, api_key = ?3, model = ?4, sort_order = ?5, is_default = ?6 WHERE id = ?7",
-            (&config.title, &config.base_url, db_api_key, &config.model, config.sort_order, config.is_default as i32, &config.id),
+            (&config.title, &config.base_url, &config.api_key, &config.model, config.sort_order, config.is_default as i32, &config.id),
         )?;
-
-        // Update API key in keyring
-        if crate::keyring_manager::is_keyring_available() {
-            let _ = crate::keyring_manager::store_api_key(
-                crate::keyring_manager::KeyType::RerankerConfig,
-                &config.id,
-                &config.api_key,
-            );
-        }
 
         Ok(())
     }
@@ -1711,11 +1443,6 @@ impl Database {
         ).unwrap_or(0);
 
         conn.execute("DELETE FROM reranker_configs WHERE id = ?1", [id])?;
-
-        let _ = crate::keyring_manager::delete_api_key(
-            crate::keyring_manager::KeyType::RerankerConfig,
-            id,
-        );
 
         // If deleted config was default, set another one as default
         if is_default != 0 {

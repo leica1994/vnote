@@ -42,7 +42,6 @@ base64 = "0.22"
 uuid = { version = "1.0", features = ["v4"] }
 regex = "1.0"
 chrono = "0.4"
-keyring = "2.3"
 sha2 = "0.10"
 arboard = "3"
 
