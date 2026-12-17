@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -8,12 +9,14 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::db::{Database, KnowledgeIndexStatus, Note};
+use crate::ai_pool::ImageData;
+use crate::db::{AiConfig, Database, KnowledgeIndexStatus, Note};
 use crate::settings::{defaults, keys, SettingsManager};
 use crate::DATABASE;
 
@@ -26,6 +29,18 @@ const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
     "2026-07-28",
 ];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
+const DEFAULT_AGENT_STEP_BUDGET: i64 = 3;
+const MAX_CHAT_IMAGES: usize = 8;
+const MAX_CHAT_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+const SUPPORTED_IMAGE_MIMES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/jpg",
+    "image/gif",
+    "image/webp",
+    "image/bmp",
+    "image/tiff",
+];
 
 const NOTE_SECTION_KEYS: &[&str] = &[
     "visual_summary",
@@ -501,7 +516,7 @@ async fn dispatch_request(method: &str, params: &Value) -> Result<Value, RpcErro
                     "title": "VNote 知识库",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "这是 VNote 本地知识库 MCP 服务。可使用 knowledge_base_search 做语义与关键词混合检索，使用 knowledge_base_list_notes / knowledge_base_get_note / knowledge_base_list_collections 浏览笔记，使用 knowledge_base_get_stats 查看统计，使用 knowledge_base_chat 让 VNote 内置模型基于知识库证据回答问题。"
+                "instructions": "这是 VNote 本地知识库 MCP 服务。可使用 knowledge_base_search 做语义与关键词混合检索，使用 knowledge_base_list_notes / knowledge_base_get_note / knowledge_base_list_collections 浏览笔记，使用 knowledge_base_get_stats 查看统计，使用 knowledge_base_chat 让 VNote 内置模型基于知识库证据回答问题。问答支持 standard（标准模式）与 agent（Agent 多步检索模式），并可附带 data URL 或本地绝对路径图片。"
             }))
         }
         "ping" => Ok(json!({})),
@@ -655,13 +670,32 @@ fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "knowledge_base_chat",
             "title": "知识库问答",
-            "description": "基于 VNote 知识库检索结果，调用 VNote 已配置的 AI 模型生成带有来源引用的回答。不会创建或修改知识库对话会话。",
+            "description": "基于 VNote 知识库检索结果，调用 VNote 已配置的 AI 模型生成带有来源引用的回答。支持 standard（标准模式，默认）与 agent（Agent 多步检索模式）；可附带图片（data URL 或本地绝对路径）。不会创建或修改知识库对话会话。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "question": {
                         "type": "string",
                         "description": "要询问知识库的问题"
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["standard", "agent"],
+                        "default": "standard",
+                        "description": "问答模式：standard 为标准模式，agent 为 Agent 多步规划与多轮检索模式"
+                    },
+                    "step_budget": {
+                        "type": "integer",
+                        "minimum": 2,
+                        "maximum": 4,
+                        "default": 3,
+                        "description": "仅 agent 模式生效，最大检索轮数，默认 3"
+                    },
+                    "images": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": MAX_CHAT_IMAGES,
+                        "description": "可选，图片列表。每项为 data URL（如 data:image/png;base64,...）或本地图片绝对路径（如 D:/images/chart.png）。最多 8 张，单张不超过 10 MB，支持 png/jpeg/gif/webp/bmp/tiff；需要所选模型支持视觉输入。"
                     },
                     "model_id": {
                         "type": "string",
@@ -676,7 +710,7 @@ fn tool_definitions() -> Vec<Value> {
                         "minimum": 1,
                         "maximum": 20,
                         "default": 8,
-                        "description": "用于回答的知识库证据数量上限，默认 8"
+                        "description": "每条检索查询返回的知识库证据数量上限，默认 8"
                     }
                 },
                 "required": ["question"]
@@ -1035,15 +1069,290 @@ async fn tool_get_stats(_args: &Value) -> Result<Value, String> {
     serde_json::to_value(stats).map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McpChatMode {
+    Standard,
+    Agent,
+}
+
+impl McpChatMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+fn parse_chat_mode(args: &Value) -> Result<McpChatMode, String> {
+    match arg_str(args, "mode")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None => Ok(McpChatMode::Standard),
+        Some(value) => match value.to_ascii_lowercase().as_str() {
+            "standard" => Ok(McpChatMode::Standard),
+            "agent" => Ok(McpChatMode::Agent),
+            _ => Err(format!(
+                "不支持的 mode: {}，可选值: standard, agent",
+                value
+            )),
+        },
+    }
+}
+
+fn parse_chat_images(args: &Value) -> Result<Vec<ImageData>, String> {
+    let raw_items: Vec<String> = match args.get("images") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::String(value)) => vec![value.clone()],
+        Some(Value::Array(items)) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                let value = item.as_str().ok_or_else(|| {
+                    "参数 `images` 的每一项必须是字符串（data URL 或本地图片绝对路径）"
+                        .to_string()
+                })?;
+                values.push(value.to_string());
+            }
+            values
+        }
+        Some(_) => {
+            return Err("参数 `images` 必须是字符串数组（data URL 或本地图片绝对路径）".to_string())
+        }
+    };
+
+    if raw_items.is_empty() {
+        return Ok(Vec::new());
+    }
+    if raw_items.len() > MAX_CHAT_IMAGES {
+        return Err(format!("图片数量最多 {} 张", MAX_CHAT_IMAGES));
+    }
+
+    let mut images = Vec::with_capacity(raw_items.len());
+    for (index, item) in raw_items.iter().enumerate() {
+        let data =
+            resolve_chat_image(item.trim()).map_err(|error| format!("第 {} 张图片无效: {}", index + 1, error))?;
+        images.push(ImageData { data });
+    }
+    Ok(images)
+}
+
+fn resolve_chat_image(input: &str) -> Result<String, String> {
+    if input.is_empty() {
+        return Err("图片内容不能为空".to_string());
+    }
+    let is_data_url = input
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"));
+    if is_data_url {
+        validate_data_url_image(input)
+    } else {
+        load_local_image(input)
+    }
+}
+
+fn is_supported_image_mime(mime: &str) -> bool {
+    SUPPORTED_IMAGE_MIMES.contains(&mime)
+}
+
+fn validate_data_url_image(input: &str) -> Result<String, String> {
+    let (header, payload) = input
+        .split_once(',')
+        .ok_or_else(|| "data URL 缺少逗号分隔的数据部分".to_string())?;
+    let header_lower = header.trim().to_ascii_lowercase();
+    if !header_lower.starts_with("data:image/") {
+        return Err("data URL 必须使用 data:image/...;base64,... 格式".to_string());
+    }
+    if !header_lower.ends_with(";base64") {
+        return Err("data URL 必须使用 base64 编码".to_string());
+    }
+    let meta = header_lower
+        .strip_prefix("data:")
+        .unwrap_or("")
+        .strip_suffix(";base64")
+        .unwrap_or("");
+    let mime = meta.split(';').next().unwrap_or("").trim();
+    if !is_supported_image_mime(mime) {
+        return Err(format!(
+            "不支持的图片类型: {}，支持 {}",
+            if mime.is_empty() { "(空)" } else { mime },
+            SUPPORTED_IMAGE_MIMES.join(", ")
+        ));
+    }
+
+    let compact: String = payload
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    if compact.is_empty() {
+        return Err("data URL 的 base64 数据为空".to_string());
+    }
+    if compact.len() > MAX_CHAT_IMAGE_BYTES / 3 * 4 + 64 {
+        return Err(format!(
+            "单张图片不能超过 {} MB",
+            MAX_CHAT_IMAGE_BYTES / 1024 / 1024
+        ));
+    }
+    let decoded = BASE64_STANDARD
+        .decode(compact.as_bytes())
+        .map_err(|error| format!("data URL 的 base64 数据无效: {}", error))?;
+    if decoded.is_empty() {
+        return Err("data URL 的图片数据为空".to_string());
+    }
+    if decoded.len() > MAX_CHAT_IMAGE_BYTES {
+        return Err(format!(
+            "单张图片不能超过 {} MB",
+            MAX_CHAT_IMAGE_BYTES / 1024 / 1024
+        ));
+    }
+
+    Ok(format!("data:{};base64,{}", mime, compact))
+}
+
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"BM") {
+        Some("image/bmp")
+    } else if bytes.starts_with(&[0x49, 0x49, 0x2A, 0x00])
+        || bytes.starts_with(&[0x4D, 0x4D, 0x00, 0x2A])
+    {
+        Some("image/tiff")
+    } else {
+        None
+    }
+}
+
+fn load_local_image(input: &str) -> Result<String, String> {
+    let path = Path::new(input);
+    if !path.is_absolute() {
+        return Err("本地图片路径必须是绝对路径（例如 D:/images/chart.png）".to_string());
+    }
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| format!("无法读取本地图片 {}: {}", input, error))?;
+    if !metadata.is_file() {
+        return Err(format!("本地路径不是文件: {}", input));
+    }
+    if metadata.len() == 0 {
+        return Err(format!("本地图片文件为空: {}", input));
+    }
+    if metadata.len() > MAX_CHAT_IMAGE_BYTES as u64 {
+        return Err(format!(
+            "单张图片不能超过 {} MB",
+            MAX_CHAT_IMAGE_BYTES / 1024 / 1024
+        ));
+    }
+    let bytes =
+        std::fs::read(path).map_err(|error| format!("读取本地图片 {} 失败: {}", input, error))?;
+    let mime = detect_image_mime(&bytes).ok_or_else(|| {
+        format!(
+            "无法识别本地图片格式: {}，支持 {}",
+            input,
+            SUPPORTED_IMAGE_MIMES.join(", ")
+        )
+    })?;
+    let encoded = BASE64_STANDARD.encode(&bytes);
+    Ok(format!("data:{};base64,{}", mime, encoded))
+}
+
+struct ChatRetrievalOutcome {
+    results: Vec<super::types::KnowledgeSearchResult>,
+    system_prompt: Option<String>,
+    extra: Value,
+}
+
+async fn retrieve_chat_context(
+    config: &AiConfig,
+    question: &str,
+    mode: McpChatMode,
+    top_k: i32,
+    step_budget: i64,
+    system_prompt: Option<&str>,
+    abort_flag: &Arc<AtomicBool>,
+) -> Result<ChatRetrievalOutcome, String> {
+    match mode {
+        McpChatMode::Standard => {
+            let expanded = super::chat::expand_queries(config, question, abort_flag).await;
+            let mut queries = vec![question.to_string()];
+            queries.extend(expanded);
+            let results =
+                super::chat::search_multi_queries(&queries, Some(top_k), abort_flag).await?;
+            let rag_context = super::chat::build_standard_context(&results, system_prompt);
+            let system_prompt =
+                crate::prompts::build_knowledge_base_chat_system_prompt(Some(rag_context));
+            Ok(ChatRetrievalOutcome {
+                results,
+                system_prompt,
+                extra: json!({ "queries": queries }),
+            })
+        }
+        McpChatMode::Agent => {
+            let step_budget = step_budget as i32;
+            let plan =
+                super::chat::generate_agent_plan(config, question, step_budget, abort_flag).await;
+            let mut aggregated = Vec::new();
+            let mut seen = HashSet::new();
+            let mut rounds = Vec::new();
+            for iteration in 1..=step_budget {
+                let queries = super::chat::generate_agent_queries(
+                    config,
+                    question,
+                    &plan,
+                    iteration,
+                    &aggregated,
+                    abort_flag,
+                )
+                .await;
+                let round_results =
+                    super::chat::search_multi_queries(&queries, Some(top_k), abort_flag).await?;
+                let mut added = 0usize;
+                for result in round_results {
+                    if seen.insert(result.chunk_id.clone()) {
+                        aggregated.push(result);
+                        added += 1;
+                    }
+                }
+                rounds.push(json!({
+                    "iteration": iteration,
+                    "queries": queries,
+                    "new_results": added,
+                    "total_results": aggregated.len()
+                }));
+            }
+            let rag_context = super::chat::build_agent_context(&plan, &aggregated, system_prompt);
+            let system_prompt = crate::prompts::build_chat_system_prompt(Some(rag_context));
+            Ok(ChatRetrievalOutcome {
+                results: aggregated,
+                system_prompt,
+                extra: json!({
+                    "plan": plan,
+                    "step_budget": step_budget,
+                    "rounds": rounds
+                }),
+            })
+        }
+    }
+}
+
 async fn tool_chat(args: &Value) -> Result<Value, String> {
-    let question = required_str(args, "question")?;
+    let question = required_str(args, "question")?.to_string();
+    let mode = parse_chat_mode(args)?;
     let top_k = optional_int(args, "top_k", 8, 1, 20)? as i32;
+    let step_budget = optional_int(args, "step_budget", DEFAULT_AGENT_STEP_BUDGET, 2, 4)?;
     let model_id = arg_str(args, "model_id")
         .map(str::trim)
         .filter(|value| !value.is_empty());
     let system_prompt = arg_str(args, "system_prompt")
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    let images = parse_chat_images(args)?;
+    let image_count = images.len();
 
     let db = get_db()?;
     let config = if let Some(id) = model_id {
@@ -1056,27 +1365,47 @@ async fn tool_chat(args: &Value) -> Result<Value, String> {
             .ok_or_else(|| "未配置默认 AI 模型，请在 VNote 设置中配置".to_string())?
     };
 
-    let results = super::search::search(question, Some(top_k)).await?;
-    let rag_context = super::chat::build_standard_context(&results, system_prompt);
-    let chat_system_prompt =
-        crate::prompts::build_knowledge_base_chat_system_prompt(Some(rag_context));
     let abort_flag = Arc::new(AtomicBool::new(false));
-    let answer = crate::ai_pool::execute_chat_messages_and_collect(
-        config.clone(),
-        chat_system_prompt,
-        vec![("user".to_string(), question.to_string())],
+    let outcome = retrieve_chat_context(
+        &config,
+        &question,
+        mode,
+        top_k,
+        step_budget,
+        system_prompt,
         &abort_flag,
     )
     .await?;
 
-    let source_count = results.len();
-    Ok(json!({
+    let answer = crate::ai_pool::execute_chat_messages_and_collect(
+        config.clone(),
+        outcome.system_prompt,
+        vec![("user".to_string(), question.clone())],
+        if images.is_empty() {
+            None
+        } else {
+            Some(images)
+        },
+        &abort_flag,
+    )
+    .await?;
+
+    let mut payload = json!({
         "question": question,
+        "mode": mode.as_str(),
         "answer": answer,
         "model": config.model,
-        "source_count": source_count,
-        "sources": results
-    }))
+        "image_count": image_count,
+        "source_count": outcome.results.len(),
+        "sources": outcome.results
+    });
+    if let (Some(target), Some(extra)) = (payload.as_object_mut(), outcome.extra.as_object()) {
+        for (key, value) in extra {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+
+    Ok(payload)
 }
 
 #[cfg(test)]
@@ -1201,6 +1530,68 @@ mod tests {
         let custom = parse_sections(&json!({ "sections": ["visual_summary", "unknown"] }))
             .unwrap_err();
         assert!(custom.contains("unknown"));
+    }
+
+    #[test]
+    fn parse_chat_mode_accepts_standard_and_agent() {
+        assert_eq!(parse_chat_mode(&json!({})).unwrap(), McpChatMode::Standard);
+        assert_eq!(
+            parse_chat_mode(&json!({ "mode": "standard" })).unwrap(),
+            McpChatMode::Standard
+        );
+        assert_eq!(
+            parse_chat_mode(&json!({ "mode": "Agent" })).unwrap(),
+            McpChatMode::Agent
+        );
+        assert!(parse_chat_mode(&json!({ "mode": "unknown" })).is_err());
+    }
+
+    #[test]
+    fn chat_tool_schema_includes_mode_and_images() {
+        let definitions = tool_definitions();
+        let chat = definitions
+            .iter()
+            .find(|definition| definition["name"] == "knowledge_base_chat")
+            .expect("chat tool definition");
+        let properties = &chat["inputSchema"]["properties"];
+        assert_eq!(properties["mode"]["enum"], json!(["standard", "agent"]));
+        assert_eq!(properties["images"]["type"], "array");
+        assert_eq!(properties["images"]["items"]["type"], "string");
+        assert_eq!(properties["images"]["maxItems"], MAX_CHAT_IMAGES);
+        assert_eq!(properties["step_budget"]["maximum"], 4);
+    }
+
+    #[test]
+    fn parse_chat_images_supports_data_url_and_local_path() {
+        let png_bytes = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let data_url = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(png_bytes));
+        let args = json!({ "images": [data_url] });
+        let parsed = parse_chat_images(&args).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].data.starts_with("data:image/png;base64,"));
+
+        let mut file = tempfile::Builder::new()
+            .suffix(".png")
+            .tempfile()
+            .expect("temp png");
+        std::io::Write::write_all(&mut file, &png_bytes).expect("write temp png");
+        let path = file.path().to_string_lossy().to_string();
+        let args = json!({ "images": [path] });
+        let parsed = parse_chat_images(&args).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0].data,
+            format!("data:image/png;base64,{}", BASE64_STANDARD.encode(png_bytes))
+        );
+    }
+
+    #[test]
+    fn parse_chat_images_rejects_invalid_inputs() {
+        assert!(parse_chat_images(&json!({ "images": "relative/chart.png" })).is_err());
+        assert!(parse_chat_images(&json!({ "images": ["data:text/plain;base64,aGVsbG8="] })).is_err());
+        assert!(parse_chat_images(&json!({ "images": [123] })).is_err());
+        let too_many: Vec<String> = (0..=MAX_CHAT_IMAGES).map(|_| "data:image/png;base64,AAAA".to_string()).collect();
+        assert!(parse_chat_images(&json!({ "images": too_many })).is_err());
     }
 
     #[tokio::test]

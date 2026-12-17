@@ -883,7 +883,7 @@ async fn stream_response_and_collect(
     }
 }
 
-async fn search_multi_queries(
+pub(super) async fn search_multi_queries(
     queries: &[String],
     top_k: Option<i32>,
     abort_flag: &Arc<AtomicBool>,
@@ -907,7 +907,7 @@ async fn search_multi_queries(
     Ok(all_results)
 }
 
-async fn expand_queries(
+pub(super) async fn expand_queries(
     ai_config: &AiConfig,
     user_message: &str,
     abort_flag: &Arc<AtomicBool>,
@@ -929,7 +929,7 @@ async fn expand_queries(
     }
 }
 
-async fn generate_agent_plan(
+pub(super) async fn generate_agent_plan(
     ai_config: &AiConfig,
     user_message: &str,
     step_budget: i32,
@@ -951,7 +951,7 @@ async fn generate_agent_plan(
     })
 }
 
-async fn generate_agent_queries(
+pub(super) async fn generate_agent_queries(
     ai_config: &AiConfig,
     user_message: &str,
     plan: &str,
@@ -1037,7 +1037,7 @@ pub(super) fn build_standard_context(results: &[KnowledgeSearchResult], custom_p
     )
 }
 
-fn build_agent_context(
+pub(super) fn build_agent_context(
     plan: &str,
     results: &[KnowledgeSearchResult],
     custom_prompt: Option<&str>,

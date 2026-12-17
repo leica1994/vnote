@@ -1040,18 +1040,39 @@ pub async fn execute_streaming_and_collect(
     execute_messages_and_collect_internal(config, messages, abort_flag).await
 }
 
-/// 执行带自定义 system prompt 与多轮消息的收集式对话（不发射事件）
+/// 执行带自定义 system prompt、多轮消息与可选图片的收集式对话（不发射事件）
 pub async fn execute_chat_messages_and_collect(
     config: AiConfig,
     system_prompt: Option<String>,
     history: Vec<(String, String)>,
+    images: Option<Vec<ImageData>>,
     abort_flag: &Arc<AtomicBool>,
 ) -> Result<String, String> {
     let mut messages = Vec::with_capacity(history.len() + 1);
     if let Some(system_prompt) = system_prompt.filter(|prompt| !prompt.trim().is_empty()) {
         messages.push(json!({ "role": "system", "content": system_prompt }));
     }
-    for (role, content) in history {
+    let images = images.filter(|items| !items.is_empty());
+    let last_user_index = history
+        .iter()
+        .rposition(|(role, _)| role.eq_ignore_ascii_case("user"));
+    for (index, (role, content)) in history.into_iter().enumerate() {
+        if Some(index) == last_user_index {
+            if let Some(images) = images.as_ref() {
+                let mut parts: Vec<Value> = vec![json!({
+                    "type": "text",
+                    "text": content
+                })];
+                for img in images {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": { "url": img.data }
+                    }));
+                }
+                messages.push(json!({ "role": role, "content": parts }));
+                continue;
+            }
+        }
         messages.push(json!({ "role": role, "content": content }));
     }
     execute_messages_and_collect_internal(config, messages, abort_flag).await

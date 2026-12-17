@@ -5,6 +5,7 @@ import { cn } from "../../utils/cn";
 import { message } from "../../utils/message";
 import { copyText } from "../../utils/clipboard";
 import { useGlassBg } from "../../hooks/useGlassBg";
+import { McpDocsSection } from "./McpDocsSection";
 
 interface McpServerStatus {
   enabled: boolean;
@@ -352,6 +353,8 @@ export function McpSettingsSection() {
           </pre>
         </div>
       </div>
+
+      <McpDocsSection endpoint={endpoint} hasToken={Boolean(tokenInput.trim())} />
     </div>
   );
 }
