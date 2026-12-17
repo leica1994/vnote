@@ -2154,6 +2154,11 @@ pub fn run() {
 
             DATABASE.set(db).expect("Database already initialized");
 
+            // 恢复知识库 MCP 服务（如用户上次已开启）
+            tauri::async_runtime::spawn(async {
+                knowledge_base::mcp::auto_start_if_enabled().await;
+            });
+
             // 设置窗口图标和大小
             if let Some(window) = app.get_webview_window("main") {
                 #[cfg(target_os = "windows")]
@@ -2336,6 +2341,9 @@ pub fn run() {
             knowledge_base::knowledge_base_get_chat_preferences,
             knowledge_base::knowledge_base_save_chat_preferences,
             knowledge_base::knowledge_base_get_stats,
+            knowledge_base::mcp::knowledge_base_mcp_get_status,
+            knowledge_base::mcp::knowledge_base_mcp_set_enabled,
+            knowledge_base::mcp::knowledge_base_mcp_update_config,
         ])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {

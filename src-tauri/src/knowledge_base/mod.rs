@@ -1,5 +1,6 @@
 pub mod chat;
 pub mod indexing;
+pub mod mcp;
 pub mod search;
 pub mod types;
 

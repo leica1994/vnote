@@ -1006,7 +1006,7 @@ fn dedupe_queries(queries: Vec<String>, limit: usize) -> Vec<String> {
         .collect()
 }
 
-fn build_standard_context(results: &[KnowledgeSearchResult], custom_prompt: Option<&str>) -> String {
+pub(super) fn build_standard_context(results: &[KnowledgeSearchResult], custom_prompt: Option<&str>) -> String {
     let references = if results.is_empty() {
         "未找到相关 visual_summary 内容。请明确说明依据不足，并尽量给出可执行的后续提问建议。".to_string()
     } else {

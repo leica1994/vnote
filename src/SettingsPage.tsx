@@ -1,5 +1,5 @@
 import {
-    ArrowLeft, Monitor, Moon, Palette, Settings as SettingsIcon, Sun, Bot, Eye, EyeOff, Loader2, Plus, Trash2, Star, Database, Sparkles, MessageSquareText, Search, HardDrive, ImagePlus, X as XIcon, SlidersHorizontal, Focus, ScanText, RefreshCw, ListChecks
+    ArrowLeft, Monitor, Moon, Palette, Settings as SettingsIcon, Sun, Bot, Eye, EyeOff, Loader2, Plus, Trash2, Star, Database, Sparkles, MessageSquareText, Search, HardDrive, ImagePlus, X as XIcon, SlidersHorizontal, Focus, ScanText, RefreshCw, ListChecks, Plug
 } from "lucide-react";
 import { useState, useEffect, useMemo, useCallback } from "react";
 import { useGlassBg } from "./hooks/useGlassBg";
@@ -9,6 +9,7 @@ import { useApp } from "./context/AppContext";
 import { useSettings } from "./context/SettingsContext";
 import { DataManagementSection } from "./components/Settings/DataManagementSection";
 import { InitializationManagementSection } from "./components/Settings/InitializationManagementSection";
+import { McpSettingsSection } from "./components/Settings/McpSettingsSection";
 import { message } from "./utils/message";
 import type { AiConfig, EmbeddingConfig, RerankerConfig, PromptConfig, ReasoningEffort } from "./types";
 
@@ -18,7 +19,7 @@ interface SettingsPageProps {
     onClose: () => void;
 }
 
-type SettingsTab = "general" | "model" | "prompt" | "data-management" | "initialization-management";
+type SettingsTab = "general" | "model" | "prompt" | "mcp" | "data-management" | "initialization-management";
 type EditingType = "ai" | "embedding" | "reranker" | null;
 
 export default function SettingsPage({ currentTheme, onThemeChange, onClose }: SettingsPageProps) {
@@ -642,6 +643,18 @@ export default function SettingsPage({ currentTheme, onThemeChange, onClose }: S
                         提示词管理
                     </button>
                     <button
+                        onClick={() => setActiveTab("mcp")}
+                        className={[
+                            "w-full flex items-center gap-3 px-3 py-2.5 text-sm rounded-lg transition-all mt-1 cursor-pointer",
+                            activeTab === "mcp"
+                                ? "bg-blue-600 text-white shadow-sm"
+                                : "text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-vnote-hover",
+                        ].join(" ")}
+                    >
+                        <Plug size={16} />
+                        MCP 服务
+                    </button>
+                    <button
                         onClick={() => setActiveTab("data-management")}
                         className={[
                             "w-full flex items-center gap-3 px-3 py-2.5 text-sm rounded-lg transition-all mt-1 cursor-pointer",
@@ -678,18 +691,22 @@ export default function SettingsPage({ currentTheme, onThemeChange, onClose }: S
                                     ? <Bot size={20} />
                                     : activeTab === "prompt"
                                         ? <MessageSquareText size={20} />
-                                        : activeTab === "data-management"
-                                            ? <HardDrive size={20} />
-                                            : <ListChecks size={20} />}
+                                        : activeTab === "mcp"
+                                            ? <Plug size={20} />
+                                            : activeTab === "data-management"
+                                                ? <HardDrive size={20} />
+                                                : <ListChecks size={20} />}
                             {activeTab === "general"
                                 ? "常规设置"
                                 : activeTab === "model"
                                     ? "模型配置"
                                     : activeTab === "prompt"
                                         ? "提示词管理"
-                                        : activeTab === "data-management"
-                                            ? "数据管理"
-                                            : "初始化管理"}
+                                        : activeTab === "mcp"
+                                            ? "MCP 服务"
+                                            : activeTab === "data-management"
+                                                ? "数据管理"
+                                                : "初始化管理"}
                         </h2>
                         <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
                             {activeTab === "general"
@@ -698,9 +715,11 @@ export default function SettingsPage({ currentTheme, onThemeChange, onClose }: S
                                     ? "配置对话模型、Embedding 和 Reranker"
                                     : activeTab === "prompt"
                                         ? "创建和管理自定义提示词模板"
-                                        : activeTab === "data-management"
-                                            ? "统一查看空间占用、分类清理与异常扫描"
-                                            : "手动规划初始化项目并按需执行"}
+                                        : activeTab === "mcp"
+                                            ? "通过本地 MCP 协议向外部客户端开放知识库"
+                                            : activeTab === "data-management"
+                                                ? "统一查看空间占用、分类清理与异常扫描"
+                                                : "手动规划初始化项目并按需执行"}
                         </p>
                     </div>
                     <button
@@ -1149,6 +1168,8 @@ export default function SettingsPage({ currentTheme, onThemeChange, onClose }: S
                             )}
                         </div>
                     )
+                ) : activeTab === "mcp" ? (
+                    <McpSettingsSection />
                 ) : activeTab === "data-management" ? (
                     <DataManagementSection notes={notes} />
                 ) : activeTab === "initialization-management" ? (

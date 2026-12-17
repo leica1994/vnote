@@ -1033,6 +1033,35 @@ pub async fn execute_streaming_and_collect(
     prompt: String,
     abort_flag: &Arc<AtomicBool>,
 ) -> Result<String, String> {
+    let messages = vec![
+        json!({ "role": "system", "content": "你是一个专业的视频内容分析师，擅长提取和总结信息。" }),
+        json!({ "role": "user", "content": prompt }),
+    ];
+    execute_messages_and_collect_internal(config, messages, abort_flag).await
+}
+
+/// 执行带自定义 system prompt 与多轮消息的收集式对话（不发射事件）
+pub async fn execute_chat_messages_and_collect(
+    config: AiConfig,
+    system_prompt: Option<String>,
+    history: Vec<(String, String)>,
+    abort_flag: &Arc<AtomicBool>,
+) -> Result<String, String> {
+    let mut messages = Vec::with_capacity(history.len() + 1);
+    if let Some(system_prompt) = system_prompt.filter(|prompt| !prompt.trim().is_empty()) {
+        messages.push(json!({ "role": "system", "content": system_prompt }));
+    }
+    for (role, content) in history {
+        messages.push(json!({ "role": role, "content": content }));
+    }
+    execute_messages_and_collect_internal(config, messages, abort_flag).await
+}
+
+async fn execute_messages_and_collect_internal(
+    config: AiConfig,
+    messages: Vec<Value>,
+    abort_flag: &Arc<AtomicBool>,
+) -> Result<String, String> {
     let pool = get_ai_pool_manager();
     let controller = pool
         .ensure_controller(&config.id, config.concurrent_limit, config.rate_limit)
@@ -1041,13 +1070,13 @@ pub async fn execute_streaming_and_collect(
     if abort_flag.load(Ordering::Relaxed) {
         return Err("请求已取消".to_string());
     }
-    streaming_collect_with_retry(pool, &config, &prompt, abort_flag).await
+    streaming_collect_with_retry(pool, &config, &messages, abort_flag).await
 }
 
 async fn streaming_collect_with_retry(
     pool: &AiPoolManager,
     config: &AiConfig,
-    prompt: &str,
+    messages: &[Value],
     abort_flag: &Arc<AtomicBool>,
 ) -> Result<String, String> {
     let mut last_error = String::new();
@@ -1063,7 +1092,7 @@ async fn streaming_collect_with_retry(
             config_id = %config_id, model_id = %model_id, attempt, max_attempts,
             "[AI池] 开始流式收集请求尝试"
         );
-        match streaming_collect_single(pool, config, prompt, abort_flag).await {
+        match streaming_collect_single(pool, config, messages, abort_flag).await {
             Ok(content) => return Ok(content),
             Err(e) => {
                 last_error = e.clone();
@@ -1090,7 +1119,7 @@ async fn streaming_collect_with_retry(
 async fn streaming_collect_single(
     pool: &AiPoolManager,
     config: &AiConfig,
-    prompt: &str,
+    messages: &[Value],
     abort_flag: &Arc<AtomicBool>,
 ) -> Result<String, String> {
     let client = pool.get_or_create_http_client(&config.id, config.request_timeout).await;
@@ -1098,10 +1127,7 @@ async fn streaming_collect_single(
 
     let body = build_chat_completions_body(
         &config.model,
-        vec![
-            json!({ "role": "system", "content": "你是一个专业的视频内容分析师，擅长提取和总结信息。" }),
-            json!({ "role": "user", "content": prompt })
-        ],
+        messages.to_vec(),
         &config.reasoning_effort,
     );
 
