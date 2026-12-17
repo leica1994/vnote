@@ -8,8 +8,10 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Listener};
 use tokio::sync::Mutex;
+use tokio::time::timeout;
 
 use super::search;
 use super::types::{
@@ -26,6 +28,19 @@ const DEFAULT_AGENT_STEP_BUDGET: i32 = 3;
 const AGENT_TOP_K: i32 = 8;
 const STANDARD_TOP_K: i32 = 8;
 const AUTO_TITLE_MAX_CHARS: usize = 26;
+const STREAM_EMIT_INTERVAL_MS: u64 = 50;
+const STREAM_DB_FLUSH_INTERVAL_MS: u64 = 300;
+const HELPER_QUERY_EXPANSION_TIMEOUT_MS: u64 = 2500;
+const HELPER_AGENT_PLAN_TIMEOUT_MS: u64 = 3000;
+const HELPER_AGENT_REFINE_TIMEOUT_MS: u64 = 2500;
+
+/// Internal helper requests (query expansion, planning, refinement) only need
+/// short text generation, so disable expensive reasoning for them.
+fn fast_helper_config(ai_config: &AiConfig) -> AiConfig {
+    let mut config = ai_config.clone();
+    config.reasoning_effort = "off".to_string();
+    config
+}
 
 fn merge_stream_fragment(accumulated: &mut String, incoming: &str) -> String {
     if incoming.is_empty() {
@@ -410,10 +425,7 @@ async fn run_standard_chat(
         },
     );
 
-    let expanded_queries = expand_queries(&ai_config, &user_message, abort_flag).await;
-    let mut queries = vec![user_message.clone()];
-    queries.extend(expanded_queries);
-
+    let queries = vec![user_message.clone()];
     let search_results = search_multi_queries(&queries, Some(STANDARD_TOP_K), abort_flag).await?;
     if abort_flag.load(Ordering::Relaxed) {
         emit_aborted(app, event_name, db, &assistant_record.id).await?;
@@ -516,7 +528,12 @@ async fn run_agent_chat(
         },
     );
 
-    let plan = generate_agent_plan(&ai_config, &user_message, step_budget, abort_flag).await;
+    // Plan generation and first-round query expansion are independent; run them concurrently.
+    let (plan, first_round_queries) = tokio::join!(
+        generate_agent_plan(&ai_config, &user_message, step_budget, abort_flag),
+        generate_agent_queries(&ai_config, &user_message, "", 1, &[], abort_flag),
+    );
+
     let agent_run = db
         .create_knowledge_agent_run(
             &session.id,
@@ -550,7 +567,19 @@ async fn run_agent_chat(
             return Err("请求已取消".to_string());
         }
 
-        let queries = generate_agent_queries(&ai_config, &user_message, &plan, iteration, &aggregated_results, abort_flag).await;
+        let queries = if iteration == 1 {
+            first_round_queries.clone()
+        } else {
+            generate_agent_queries(
+                &ai_config,
+                &user_message,
+                &plan,
+                iteration,
+                &aggregated_results,
+                abort_flag,
+            )
+            .await
+        };
         let _ = app.emit(
             event_name,
             KnowledgeChatEvent::Retrieving {
@@ -804,6 +833,13 @@ fn convert_images(images: Option<Vec<super::types::KnowledgeChatImageData>>) -> 
     })
 }
 
+struct StreamingPersistenceState {
+    full_content: String,
+    pending_delta: String,
+    last_emit: Instant,
+    last_db_flush: Instant,
+}
+
 async fn stream_response_and_collect(
     app: AppHandle,
     event_name: &str,
@@ -818,8 +854,15 @@ async fn stream_response_and_collect(
     let capture_event = format!("{}-capture", event_name);
     let forward_event = event_name.to_string();
     let assistant_message_id = assistant_message_id.to_string();
-    let full_content = Arc::new(std::sync::Mutex::new(String::new()));
-    let full_content_clone = full_content.clone();
+    let assistant_message_id_for_listener = assistant_message_id.clone();
+    let started_at = Instant::now();
+    let state = Arc::new(std::sync::Mutex::new(StreamingPersistenceState {
+        full_content: String::new(),
+        pending_delta: String::new(),
+        last_emit: started_at,
+        last_db_flush: started_at,
+    }));
+    let state_for_listener = state.clone();
 
     use crate::ai_pool::StreamEvent;
     let app_for_listener = app.clone();
@@ -827,28 +870,64 @@ async fn stream_response_and_collect(
         if let Ok(payload) = serde_json::from_str::<StreamEvent>(&event.payload()) {
             match payload {
                 StreamEvent::Delta { content } => {
-                    if let Ok(mut full_content) = full_content_clone.lock() {
-                        let delta = merge_stream_fragment(&mut full_content, &content);
+                    let mut emit_delta: Option<String> = None;
+                    let mut db_content: Option<String> = None;
+                    {
+                        let Ok(mut state) = state_for_listener.lock() else {
+                            return;
+                        };
+                        let delta = merge_stream_fragment(&mut state.full_content, &content);
                         if delta.is_empty() {
                             return;
                         }
+                        state.pending_delta.push_str(&delta);
+
+                        let now = Instant::now();
+                        if state.last_emit.elapsed().as_millis() as u64 >= STREAM_EMIT_INTERVAL_MS
+                            || state.pending_delta.len() >= 256
+                        {
+                            emit_delta = Some(std::mem::take(&mut state.pending_delta));
+                            state.last_emit = now;
+                        }
+                        if state.last_db_flush.elapsed().as_millis() as u64
+                            >= STREAM_DB_FLUSH_INTERVAL_MS
+                        {
+                            db_content = Some(state.full_content.clone());
+                            state.last_db_flush = now;
+                        }
+                    }
+
+                    if let Some(content) = db_content {
                         if let Some(db) = DATABASE.get() {
                             let _ = db.update_knowledge_chat_message_content(
-                                &assistant_message_id,
-                                &full_content,
+                                &assistant_message_id_for_listener,
+                                &content,
                                 "streaming",
                                 None,
                             );
                         }
+                    }
+
+                    if let Some(content) = emit_delta {
                         let _ = app_for_listener.emit(
                             &forward_event,
-                            KnowledgeChatEvent::Streaming {
-                                content: delta,
-                            },
+                            KnowledgeChatEvent::Streaming { content },
                         );
                     }
                 }
                 StreamEvent::Done { success: false, error } => {
+                    let pending_delta = state_for_listener
+                        .lock()
+                        .map(|mut state| std::mem::take(&mut state.pending_delta))
+                        .unwrap_or_default();
+                    if !pending_delta.is_empty() {
+                        let _ = app_for_listener.emit(
+                            &forward_event,
+                            KnowledgeChatEvent::Streaming {
+                                content: pending_delta,
+                            },
+                        );
+                    }
                     if let Some(error) = error {
                         let _ = app_for_listener.emit(
                             &forward_event,
@@ -874,11 +953,38 @@ async fn stream_response_and_collect(
     let result = execute_streaming_chat(stream_req, rag_context).await;
     app.unlisten(listener_id);
 
+    let (remaining_delta, final_content) = state
+        .lock()
+        .map(|mut state| {
+            (
+                std::mem::take(&mut state.pending_delta),
+                state.full_content.clone(),
+            )
+        })
+        .unwrap_or_else(|_| (String::new(), String::new()));
+
+    if !remaining_delta.is_empty() {
+        let _ = app.emit(
+            event_name,
+            KnowledgeChatEvent::Streaming {
+                content: remaining_delta,
+            },
+        );
+    }
+
+    if !final_content.is_empty() {
+        if let Some(db) = DATABASE.get() {
+            let _ = db.update_knowledge_chat_message_content(
+                &assistant_message_id,
+                &final_content,
+                "streaming",
+                None,
+            );
+        }
+    }
+
     match result {
-        Ok(_) => Ok(full_content
-            .lock()
-            .map(|content| content.clone())
-            .unwrap_or_default()),
+        Ok(_) => Ok(final_content),
         Err(e) => Err(e),
     }
 }
@@ -888,18 +994,24 @@ pub(super) async fn search_multi_queries(
     top_k: Option<i32>,
     abort_flag: &Arc<AtomicBool>,
 ) -> Result<Vec<KnowledgeSearchResult>, String> {
+    if abort_flag.load(Ordering::Relaxed) {
+        return Err("请求已取消".to_string());
+    }
+    if queries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let batches = match search::search_batch(queries, top_k).await {
+        Ok(batches) => batches,
+        Err(_) => return Ok(Vec::new()),
+    };
+
     let mut all_results = Vec::new();
     let mut seen_chunks = HashSet::new();
-
-    for query in queries {
-        if abort_flag.load(Ordering::Relaxed) {
-            return Err("请求已取消".to_string());
-        }
-        if let Ok(results) = search::search(query, top_k).await {
-            for result in results {
-                if seen_chunks.insert(result.chunk_id.clone()) {
-                    all_results.push(result);
-                }
+    for results in batches {
+        for result in results {
+            if seen_chunks.insert(result.chunk_id.clone()) {
+                all_results.push(result);
             }
         }
     }
@@ -917,7 +1029,21 @@ pub(super) async fn expand_queries(
         user_message
     );
 
-    match execute_streaming_and_collect(ai_config.clone(), prompt, abort_flag).await {
+    let config = fast_helper_config(ai_config);
+    let response = match timeout(
+        Duration::from_millis(HELPER_QUERY_EXPANSION_TIMEOUT_MS),
+        execute_streaming_and_collect(config, prompt, abort_flag),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::info!("[knowledge_base] 查询扩展超时，跳过扩展查询");
+            return Vec::new();
+        }
+    };
+
+    match response {
         Ok(content) => content
             .lines()
             .map(str::trim)
@@ -939,16 +1065,21 @@ pub(super) async fn generate_agent_plan(
         "你是本地知识库 Agent 规划助手。请围绕用户问题输出一份简洁计划。\n要求：\n1. 输出 3-5 条要点\n2. 包含要回答的核心问题、需要比较的维度、可能的证据缺口\n3. 不要输出 Markdown 标题\n4. 计划应适合最多 {} 轮检索\n\n用户问题：{}",
         step_budget, user_message
     );
+    let fallback = format!(
+        "- 明确用户问题的核心目标\n- 按主题检索相关 visual_summary 片段\n- 汇总跨笔记证据并标出缺口\n- 基于检索结果给出结构化回答\n- 若依据不足，明确说明不确定项\n\n原始问题：{}",
+        user_message
+    );
 
-    execute_streaming_and_collect(ai_config.clone(), prompt, abort_flag)
+    let config = fast_helper_config(ai_config);
+    match timeout(
+        Duration::from_millis(HELPER_AGENT_PLAN_TIMEOUT_MS),
+        execute_streaming_and_collect(config, prompt, abort_flag),
+    )
     .await
-    .map(|content| content.trim().to_string())
-    .unwrap_or_else(|_| {
-        format!(
-            "- 明确用户问题的核心目标\n- 按主题检索相关 visual_summary 片段\n- 汇总跨笔记证据并标出缺口\n- 基于检索结果给出结构化回答\n- 若依据不足，明确说明不确定项\n\n原始问题：{}",
-            user_message
-        )
-    })
+    {
+        Ok(Ok(content)) if !content.trim().is_empty() => content.trim().to_string(),
+        _ => fallback,
+    }
 }
 
 pub(super) async fn generate_agent_queries(
@@ -978,8 +1109,20 @@ pub(super) async fn generate_agent_queries(
         plan,
         if evidence_titles.is_empty() { "- 暂无命中" } else { &evidence_titles }
     );
+    let fallback = dedupe_queries(vec![user_message.to_string()], 1);
 
-    match execute_streaming_and_collect(ai_config.clone(), prompt, abort_flag).await {
+    let config = fast_helper_config(ai_config);
+    let response = match timeout(
+        Duration::from_millis(HELPER_AGENT_REFINE_TIMEOUT_MS),
+        execute_streaming_and_collect(config, prompt, abort_flag),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => return fallback,
+    };
+
+    match response {
         Ok(content) => {
             let lines = content
                 .lines()
@@ -991,7 +1134,7 @@ pub(super) async fn generate_agent_queries(
             queries.extend(lines);
             dedupe_queries(queries, 3)
         }
-        Err(_) => dedupe_queries(vec![user_message.to_string()], 1),
+        Err(_) => fallback,
     }
 }
 

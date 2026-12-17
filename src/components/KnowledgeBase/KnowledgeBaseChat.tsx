@@ -1,4 +1,4 @@
-import { Fragment, useState, useRef, useEffect, useCallback, useMemo } from "react";
+import { Fragment, memo, useState, useRef, useEffect, useCallback, useMemo } from "react";
 import {
   Send,
   Square,
@@ -806,6 +806,10 @@ export function KnowledgeBaseChat() {
       setActiveCitation(null);
       activeCitationTimerRef.current = null;
     }, 2400);
+  }, [activeRuntimeKey, patchRuntime]);
+
+  const handleSelectMessage = useCallback((messageId: string) => {
+    patchRuntime(activeRuntimeKey, { inspectorMessageId: messageId });
   }, [activeRuntimeKey, patchRuntime]);
 
   const persistCurrentSessionMeta = useCallback(async (
@@ -1740,17 +1744,13 @@ export function KnowledgeBaseChat() {
                       message={message}
                       compact={compactMessageDensity}
                       isSelected={selectedInspectorMessage?.id === message.id}
-                      onSelect={() => {
-                        if (message.role === "assistant") {
-                          patchRuntime(activeRuntimeKey, { inspectorMessageId: message.id });
-                        }
-                      }}
+                      onSelect={handleSelectMessage}
                       onCopy={handleCopyMessage}
                       onEdit={handleEditMessage}
                       onRetry={handleRetryMessage}
                       canEdit={(!streaming || stopping) && message.role === "user"}
                       canRetry={(!streaming || stopping) && message.role === "user"}
-                      onCitationClick={(rank) => handleCitationClick(message.id, rank)}
+                      onCitationClick={handleCitationClick}
                       activeCitationRank={
                         activeCitation?.messageId === message.id ? activeCitation.rank : null
                       }
@@ -2166,7 +2166,7 @@ export function KnowledgeBaseChat() {
   );
 }
 
-function MessageCard({
+const MessageCard = memo(function MessageCard({
   message,
   compact,
   isSelected,
@@ -2182,13 +2182,13 @@ function MessageCard({
   message: UiMessage;
   compact: boolean;
   isSelected: boolean;
-  onSelect: () => void;
+  onSelect: (messageId: string) => void;
   onCopy: (content: string) => void;
   onEdit: (message: UiMessage) => void;
   onRetry: (message: UiMessage) => void;
   canEdit: boolean;
   canRetry: boolean;
-  onCitationClick?: (rank: number) => void;
+  onCitationClick?: (messageId: string, rank: number) => void;
   activeCitationRank?: number | null;
 }) {
   const isUser = message.role === "user";
@@ -2214,7 +2214,9 @@ function MessageCard({
 
       <div className={cn("min-w-0 max-w-[82%] group", isUser ? "items-end" : "items-start") }>
         <div
-          onClick={onSelect}
+          onClick={() => {
+            if (message.role === "assistant") onSelect(message.id);
+          }}
           className={cn(
             "rounded-2xl px-4 transition-all",
             compact ? "py-3" : "py-3.5",
@@ -2247,7 +2249,7 @@ function MessageCard({
               className="text-sm leading-7"
               enableEvidenceCitations={!isUser}
               citationSources={message.sources}
-              onCitationClick={onCitationClick}
+              onCitationClick={onCitationClick ? (rank) => onCitationClick(message.id, rank) : undefined}
               activeCitationRank={activeCitationRank}
             />
           ) : message.status === "streaming" ? (
@@ -2319,4 +2321,4 @@ function MessageCard({
       </div>
     </div>
   );
-}
+});
